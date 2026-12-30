@@ -42,9 +42,11 @@ const COLOR_FAIL = '#ef4444'
 
 const IK_ALPHA = 0.5
 const IK_ITER = 120
-const IK_OK_SQ = 0.01 // squared distance the IK must reach for a move to work
-const IK_STICK_SQ = 0.02 // looser threshold used for the initial stick-on
-const IK_LIMIT_SQ = 0.0025 // solver stop threshold
+const ATTACH_TOL = 0.05 // metres a paw may sit from its hold and still count as "on"
+const IK_OK_SQ = ATTACH_TOL * ATTACH_TOL // squared distance the IK must reach for a move to work
+const IK_STICK_SQ = 0.0036 // looser threshold used for the initial stick-on
+const IK_LIMIT_SQ = 0.0009 // solver stop threshold
+const MAX_PAWS_PER_HOLD = 2 // how many paws may share one hold
 const BODY_X_LIMIT = 4.5 // how far the hips may travel sideways
 const BODY_Z_MIN = -9 // and along the wall ...
 const BODY_Z_MAX = 6.5 // ... between these bounds
@@ -81,10 +83,10 @@ let selected: Selection = null
 let anim: MoveAnim | null = null
 let topZ = 0
 
-let gizmo: TransformControls | null = null
-let gizmoHelper: Object3D | null = null
+let gizmoT: TransformControls | null = null
+let gizmoR: TransformControls | null = null
+const gizmoHelpers: Object3D[] = []
 let gizmoActive = false
-let gizmoMode: 'translate' | 'rotate' = 'translate'
 let rootMoved = false
 let rootY0 = 1
 
@@ -112,8 +114,7 @@ function defaultMsg(): string {
   return 'Click a paw/hand, then click a hold. Click bare rock to release a paw. Click the body for the move/rotate gizmo.'
 }
 
-const GIZMO_MSG
-  = 'Body selected — drag the gizmo arrows/rings to move or rotate the bear (T / R). Esc or click bare rock to finish.'
+const GIZMO_MSG = 'Body selected — drag the arrows to move, the rings to rotate. Enter/Esc or click elsewhere on the field to finish.'
 
 function buildHud(): void {
   const el = document.createElement('div')
@@ -123,8 +124,6 @@ function buildHud(): void {
       <div class="hud-msg" id="hud-msg"></div>
       <div class="hud-row">
         <span class="hud-moves">Moves: <b id="hud-moves">0</b></span>
-        <button id="hud-mode-translate" class="hidden">Move (T)</button>
-        <button id="hud-mode-rotate" class="hidden">Rotate (R)</button>
         <button id="hud-deselect">Deselect</button>
         <button id="hud-restart">Restart</button>
       </div>
@@ -153,12 +152,6 @@ function buildHud(): void {
         setSel(null)
       }
     }
-  })
-  document.getElementById('hud-mode-translate')!.addEventListener('click', () => {
-    setGizmoMode('translate')
-  })
-  document.getElementById('hud-mode-rotate')!.addEventListener('click', () => {
-    setGizmoMode('rotate')
   })
   document.getElementById('hud-restart')!.addEventListener('click', () => location.reload())
   document.getElementById('win-again')!.addEventListener('click', () => location.reload())
@@ -363,12 +356,78 @@ function lerpJoint(a: JointAngles, b: JointAngles, t: number): JointAngles {
   return q
 }
 
+// The two front legs share the torso joint (RJoint_Torso_XYZ_C), so solving
+// one leg drags the other off its hold. Re-solve pinned paws in
+// Gauss-Seidel passes: each pass solves only the paws that are off their
+// hold, and a paw that is still off after being solved is unreachable and
+// stops being retried (the caller slips it afterwards).
+function reSolvePinned(q: JointAngles, pins: Map<string, Object3D>): JointAngles {
+  const k = kin as Kinematics
+  const tmp = new Vector3()
+  let qcur = q
+  const hopeless = new Set<string>()
+  for (let pass = 0; pass < 3; pass++) {
+    let fwd = k.forwardKinematics(qcur, k.root.matrixWorld)
+    const off: Array<[string, Object3D]> = []
+    for (const [eff, hold] of pins) {
+      const d = hold.getWorldPosition(tmp).distanceTo(k.getPosition(fwd[eff]))
+      if (d * d > IK_OK_SQ && !hopeless.has(eff)) {
+        off.push([eff, hold])
+      }
+    }
+    if (off.length === 0) {
+      break
+    }
+    for (const [eff, hold] of off) {
+      const tgt = hold.getWorldPosition(tmp.clone())
+      const [q2] = k.inverseKinematics(
+        qcur,
+        eff,
+        tgt,
+        k.root.matrixWorld,
+        IK_ALPHA,
+        IK_LIMIT_SQ,
+        IK_ITER,
+      )
+      qcur = q2
+    }
+    fwd = k.forwardKinematics(qcur, k.root.matrixWorld)
+    for (const [eff, hold] of off) {
+      const d = hold.getWorldPosition(tmp).distanceTo(k.getPosition(fwd[eff]))
+      if (d * d > IK_OK_SQ) {
+        hopeless.add(eff)
+      }
+    }
+  }
+  return qcur
+}
+
+// Squared distance of every pinned paw from its hold in the current pose.
+function pinErrors(): Array<[string, number]> {
+  const k = kin as Kinematics
+  const fwd = k.forwardKinematics(k.getCurrentStateConfig(), k.root.matrixWorld)
+  const tmp = new Vector3()
+  const out: Array<[string, number]> = []
+  for (const [eff, hold] of attachMap) {
+    const d = hold.getWorldPosition(tmp).distanceTo(k.getPosition(fwd[eff]))
+    out.push([eff, d * d])
+  }
+  return out
+}
+
 function tryMove(eff: string, hold: Object3D): void {
   const k = kin as Kinematics
 
   const already = attachMap.get(eff)
   if (already === hold) {
     msg(`${labelOf(eff)} is already on that hold.`)
+    return
+  }
+  if ((occupancy.get(hold) ?? 0) >= MAX_PAWS_PER_HOLD) {
+    msg(
+      `Two paws are already on that hold — at most ${MAX_PAWS_PER_HOLD}.`,
+      'warn',
+    )
     return
   }
 
@@ -385,10 +444,25 @@ function tryMove(eff: string, hold: Object3D): void {
   )
 
   if (err.lengthSq() <= IK_OK_SQ) {
+    // Keep the other paws on their holds: solving this leg can drag them
+    // through the shared torso joint, so re-solve everybody at q2.
+    const pins = new Map(attachMap)
+    pins.set(eff, hold)
+    const q3 = reSolvePinned(q2, pins)
+    const fwd = k.forwardKinematics(q3, k.root.matrixWorld)
+    const dMove = target.distanceTo(k.getPosition(fwd[eff]))
+    if (dMove > ATTACH_TOL) {
+      flashPicker(eff)
+      msg(
+        `${labelOf(eff)} cannot hold on there without pulling the other paws off.`,
+        'warn',
+      )
+      return
+    }
     busy = true
     anim = {
       from: q,
-      to: q2,
+      to: q3,
       start: performance.now(),
       duration: 400,
       effector: eff,
@@ -432,53 +506,62 @@ function clampRoot(): void {
   rootMoved = true
 }
 
-function showModeButtons(on: boolean): void {
-  const t = document.getElementById('hud-mode-translate') as HTMLElement
-  const r = document.getElementById('hud-mode-rotate') as HTMLElement
-  t.classList.toggle('hidden', !on)
-  r.classList.toggle('hidden', !on)
-  t.classList.toggle('active', on && gizmoMode === 'translate')
-  r.classList.toggle('active', on && gizmoMode === 'rotate')
+// One visual gimbal made of two TransformControls instances pinned to the
+// bear: the translate instance draws the arrows, the rotate instance draws
+// the rings. Whichever handle grabs the pointer first wins; the other
+// instance stands down for the duration of that drag.
+function onGizmoDraggingChanged(event: { value: unknown }): void {
+  const value = event.value as boolean
+  controls.enabled = !value
+  if (value || !gizmoActive || !rootMoved) {
+    return
+  }
+  // Drag finished: paws try to re-grip their holds at the new pose.
+  resolveAttachedPaws()
 }
 
-function setGizmoMode(mode: 'translate' | 'rotate'): void {
-  gizmoMode = mode
-  if (gizmo && gizmoActive) {
-    gizmo.setMode(mode)
-    // No vertical dragging: the bear stays on the board (yaw ring stays in rotate mode).
-    gizmo.showY = mode === 'rotate'
+function makeGizmos(): void {
+  const t = new TransformControls(camera, renderer.domElement)
+  const r = new TransformControls(camera, renderer.domElement)
+  t.setMode('translate')
+  r.setMode('rotate')
+  // No vertical dragging: the bear stays on the board (yaw ring stays).
+  t.showY = false
+  for (const [tc, other] of [[t, r], [r, t]] as const) {
+    tc.addEventListener('dragging-changed', onGizmoDraggingChanged)
+    tc.addEventListener('objectChange', () => {
+      clampRoot()
+    })
+    tc.addEventListener('mouseDown', () => {
+      other.enabled = false
+    })
+    tc.addEventListener('mouseUp', () => {
+      other.enabled = true
+    })
+    const helper = tc.getHelper()
+    gizmoHelpers.push(helper)
+    scene.add(helper)
   }
-  showModeButtons(gizmoActive)
+  gizmoT = t
+  gizmoR = r
 }
 
 function startGizmo(): void {
   const k = kin as Kinematics
   rootY0 = k.root.position.y
-  if (!gizmo) {
-    gizmo = new TransformControls(camera, renderer.domElement)
-    gizmo.addEventListener('dragging-changed', (event) => {
-      const value = (event as unknown as { value: boolean }).value
-      controls.enabled = !value
-      if (value || !gizmoActive || !rootMoved) {
-        return
-      }
-      // Drag finished: paws try to re-grip their holds at the new pose.
-      resolveAttachedPaws()
-    })
-    gizmo.addEventListener('objectChange', () => {
-      clampRoot()
-    })
-    gizmoHelper = gizmo.getHelper()
-    scene.add(gizmoHelper)
+  if (!gizmoT || !gizmoR) {
+    makeGizmos()
   }
   gizmoActive = true
-  gizmo.attach(k.root)
-  gizmo.setMode(gizmoMode)
-  gizmo.showY = gizmoMode === 'rotate'
-  if (gizmoHelper) {
-    gizmoHelper.visible = true
+  if (gizmoT && gizmoR) {
+    gizmoT.enabled = true
+    gizmoR.enabled = true
+    gizmoT.attach(k.root)
+    gizmoR.attach(k.root)
   }
-  showModeButtons(true)
+  for (const helper of gizmoHelpers) {
+    helper.visible = true
+  }
   setSel({ kind: 'body' })
   msg(GIZMO_MSG)
 }
@@ -488,14 +571,16 @@ function endGizmo(): void {
     return
   }
   gizmoActive = false
-  if (gizmo) {
-    gizmo.detach()
+  if (gizmoT && gizmoR) {
+    gizmoT.detach()
+    gizmoR.detach()
+    gizmoT.enabled = true
+    gizmoR.enabled = true
   }
-  if (gizmoHelper) {
-    gizmoHelper.visible = false
+  for (const helper of gizmoHelpers) {
+    helper.visible = false
   }
   controls.enabled = true
-  showModeButtons(false)
   setSel(null)
   if (rootMoved) {
     resolveAttachedPaws()
@@ -512,28 +597,19 @@ function resolveAttachedPaws(): void {
   k.root.updateMatrixWorld(true)
   const attached = [...attachMap.entries()]
   const slipped: string[] = []
-  let qcur = k.getCurrentStateConfig()
-  for (const [eff, hold] of attached) {
-    const tgt = hold.getWorldPosition(new Vector3())
-    const [q2, err] = k.inverseKinematics(
-      qcur,
-      eff,
-      tgt,
-      k.root.matrixWorld,
-      IK_ALPHA,
-      IK_LIMIT_SQ,
-      80,
-    )
-    if (err.lengthSq() > IK_OK_SQ) {
+
+  k.setConfiguration(reSolvePinned(k.getCurrentStateConfig(), new Map(attachMap)))
+  for (const [eff, d] of pinErrors()) {
+    if (d > IK_OK_SQ) {
+      const hold = attachMap.get(eff)
+      if (hold) {
+        releaseHold(hold)
+        attachMap.delete(eff)
+      }
       slipped.push(labelOf(eff))
-      releaseHold(hold)
-      attachMap.delete(eff)
-      continue
     }
-    qcur = q2
   }
 
-  k.setConfiguration(qcur)
   rootMoved = false
   moves += 1
   movesEl.textContent = String(moves)
@@ -559,10 +635,36 @@ function finalizeMove(a: MoveAnim): void {
   attachMap.set(a.effector, a.hold)
   occupyHold(a.hold)
 
+  // The move can still have dragged other paws off their holds through the
+  // shared torso joint; release whatever ended up beside a hold instead of
+  // pretending it is on it.
+  const slipped: string[] = []
+  for (const [eff, d] of pinErrors()) {
+    if (d > IK_OK_SQ) {
+      const hold = attachMap.get(eff)
+      if (hold) {
+        releaseHold(hold)
+        attachMap.delete(eff)
+      }
+      slipped.push(labelOf(eff))
+    }
+  }
+
   moves += 1
   movesEl.textContent = String(moves)
   setSel(null)
-  msg(`${labelOf(a.effector)} attached to a hold.`, 'ok')
+  if (slipped.length > 0) {
+    const list = slipped.length > 1
+      ? `${slipped.slice(0, -1).join(', ')} and ${slipped[slipped.length - 1]}`
+      : slipped[0]
+    msg(
+      `${labelOf(a.effector)} attached, but the ${list} slipped off! Reposition it.`,
+      'warn',
+    )
+  }
+  else {
+    msg(`${labelOf(a.effector)} attached to a hold.`, 'ok')
+  }
   checkWin()
 }
 
@@ -629,6 +731,7 @@ function initialAttach(): void {
     const pos = effObj.getWorldPosition(new Vector3())
     const candidates = holds
       .map(h => ({ h, d: h.getWorldPosition(new Vector3()).distanceToSquared(pos) }))
+      .filter(c => (occupancy.get(c.h) ?? 0) < MAX_PAWS_PER_HOLD)
       .sort((a, b) => a.d - b.d)
       .slice(0, 8)
 
@@ -652,6 +755,20 @@ function initialAttach(): void {
     }
   }
   k.root.updateMatrixWorld(true)
+
+  // The sequential stick-on above ignores coupling: a later limb can drag an
+  // earlier paw off its hold through the shared torso joint. Re-solve
+  // everybody together, then let go of whatever still cannot hold on.
+  k.setConfiguration(reSolvePinned(k.getCurrentStateConfig(), new Map(attachMap)))
+  for (const [eff, d] of pinErrors()) {
+    if (d > IK_STICK_SQ) {
+      const hold = attachMap.get(eff)
+      if (hold) {
+        releaseHold(hold)
+        attachMap.delete(eff)
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -664,21 +781,18 @@ function handleClick(ev: PointerEvent): void {
   }
   setRay(ev)
 
-  // 0. While the body gizmo is active, clicks on the gizmo itself are
-  // ignored, clicks on the bear keep it open, anything else closes it.
-  // Only Mesh hits count: the gizmo contains huge invisible helper Lines
-  // (scale 1e6) that THREE's raycaster still tests, which would make the
-  // whole screen count as "gizmo".
+  // 0. While the body gizmo is active, clicks on the gimbal itself are
+  // ignored; any other click on the field deselects. Only Mesh hits count:
+  // the gizmos contain huge invisible helper Lines (scale 1e6) that
+  // THREE's raycaster still tests, which would make the whole screen count
+  // as "gizmo".
   if (gizmoActive) {
-    const onGizmo = gizmoHelper
-      ? ray
-          .intersectObject(gizmoHelper, true)
-          .some(hit => hit.object.type === 'Mesh')
-      : false
-    if (onGizmo) {
-      return
-    }
-    if (!raycastBody()) {
+    const onGizmo = gizmoHelpers.some(helper =>
+      ray
+        .intersectObject(helper, true)
+        .some(hit => hit.object.type === 'Mesh'),
+    )
+    if (!onGizmo) {
       endGizmo()
     }
     return
@@ -786,14 +900,8 @@ function addPointerListeners(): void {
     if (!gizmoActive) {
       return
     }
-    if (ev.key === 'Escape') {
+    if (ev.key === 'Escape' || ev.key === 'Enter') {
       endGizmo()
-    }
-    else if (ev.key === 't' || ev.key === 'T') {
-      setGizmoMode('translate')
-    }
-    else if (ev.key === 'r' || ev.key === 'R') {
-      setGizmoMode('rotate')
     }
   })
 }
@@ -831,7 +939,9 @@ export function startGame(bearKinematics: Kinematics, holdList: Object3D[]): voi
       get won() { return won },
       get camera() { return camera },
       get gizmoActive() { return gizmoActive },
-      get gizmo() { return gizmo },
+      get gizmoT() { return gizmoT },
+      get gizmoR() { return gizmoR },
+      get occupancy() { return occupancy },
     }
   }
 }

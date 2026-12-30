@@ -118,16 +118,6 @@ body {
   background: #3d3d3d;
 }
 
-.hud-row button.active {
-  background: #14532d;
-  border-color: #22c55e;
-  color: #d9f99d;
-}
-
-.hidden {
-  display: none !important;
-}
-
 #win-overlay {
   position: fixed;
   inset: 0;
