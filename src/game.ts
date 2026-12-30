@@ -322,6 +322,22 @@ function raycastHold(): Object3D | null {
   return null
 }
 
+// The hold under the ray, but only if it lies behind minDist — used to read
+// "click the paw standing on a hold" as "stack onto that hold".
+function holdBehind(minDist: number): Object3D | null {
+  const hits = ray.intersectObjects(holds, true)
+  for (const hit of hits) {
+    if (hit.distance <= minDist) {
+      continue
+    }
+    const h = holdFromObject(hit.object)
+    if (h) {
+      return h
+    }
+  }
+  return null
+}
+
 function raycastBody(): boolean {
   const k = kin as Kinematics
   return ray
@@ -798,14 +814,31 @@ function handleClick(ev: PointerEvent): void {
     return
   }
 
-  // 1. Picking a paw/hand marker.
+  // 1. Picking a paw/hand marker. The picker spheres sit right in front of
+  // the holds, so with a limb selected, clicking another paw that is
+  // gripping a hold with room is read as "stack onto that hold" instead of
+  // selecting the other paw.
   const pickerHit = ray.intersectObjects(pickerMeshes)[0]
   if (pickerHit) {
     const eff = pickerHit.object.userData.effector as string
+    const selEff = selected?.kind === 'limb' ? selected.effector : null
+    if (selEff && selEff !== eff) {
+      const behind = holdBehind(pickerHit.distance)
+      if (
+        behind &&
+        attachMap.get(eff) === behind &&
+        (occupancy.get(behind) ?? 0) < MAX_PAWS_PER_HOLD
+      ) {
+        tryMove(selEff, behind)
+        return
+      }
+    }
     if (selected?.kind === 'limb' && selected.effector === eff) {
       setSel(null)
     }
-    else { setSel({ kind: 'limb', effector: eff }) }
+    else {
+      setSel({ kind: 'limb', effector: eff })
+    }
     return
   }
 
