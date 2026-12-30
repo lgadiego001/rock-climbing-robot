@@ -1,6 +1,6 @@
-import { Object3D, Vector3, Matrix4 } from 'three'
+import { Matrix4, Object3D, Vector3 } from 'three'
 import { calcForwardKinematics } from './taiwanbear_kinematics'
-//import { Vector } from 'three/examples/jsm/Addons.js'
+// import { Vector } from 'three/examples/jsm/Addons.js'
 
 interface Rot3Angles {
   x: number
@@ -52,7 +52,7 @@ class Kinematics {
     this.qConfigIndex = ind
     this.qConfigIndexReversed = indRev
     this.qConfigLength = this.qConfigIndexReversed.length
-    
+
     {
       const q = this.getCurrentStateConfig()
       q.RJoint_Back_Lower_Z_L = (q.RJoint_Back_Lower_Z_L as number) + Math.PI / 4
@@ -62,7 +62,6 @@ class Kinematics {
       q.RJoint_Front_Lower_Z_R
         = (q.RJoint_Front_Lower_Z_R as number) + Math.PI / 8
       this.homePositionConfig = q
-      
     }
 
     this.homePositionFwd = this.forwardKinematics(this.homePositionConfig, new Matrix4())
@@ -93,13 +92,6 @@ class Kinematics {
         count = count + 1
       }
     }
-
-    console.log('qConfigIndex', JSON.stringify(qConfigIndex))
-    console.log(
-      'qConfigIndexReversed',
-      qConfigIndexReversed.length,
-      JSON.stringify(qConfigIndexReversed),
-    )
 
     return [qConfigIndex, qConfigIndexReversed]
   }
@@ -173,6 +165,49 @@ class Kinematics {
     return new Vector3(me[0 + 3 * 4], me[1 + 3 * 4], me[2 + 3 * 4])
   }
 
+  // Solves (A)x = b for a 3x3 system by Gaussian elimination with
+  // partial pivoting. Returns null when the matrix is singular.
+  solveLinear3(a: number[][], b: Vector3): Vector3 | null {
+    const m = [
+      [a[0][0], a[0][1], a[0][2], b.x],
+      [a[1][0], a[1][1], a[1][2], b.y],
+      [a[2][0], a[2][1], a[2][2], b.z],
+    ]
+
+    for (let col = 0; col < 3; col++) {
+      let piv = col
+      for (let r = col + 1; r < 3; r++) {
+        if (Math.abs(m[r][col]) > Math.abs(m[piv][col])) {
+          piv = r
+        }
+      }
+      if (Math.abs(m[piv][col]) < 1e-12) {
+        return null
+      }
+      const tmpRow = m[col]
+      m[col] = m[piv]
+      m[piv] = tmpRow
+
+      for (let r = col + 1; r < 3; r++) {
+        const f = m[r][col] / m[col][col]
+        for (let c = col; c < 4; c++) {
+          m[r][c] -= f * m[col][c]
+        }
+      }
+    }
+
+    const x = [0, 0, 0]
+    for (let r = 2; r >= 0; r--) {
+      let s = m[r][3]
+      for (let c = r + 1; c < 3; c++) {
+        s -= m[r][c] * x[c]
+      }
+      x[r] = s / m[r][r]
+    }
+
+    return new Vector3(x[0], x[1], x[2])
+  }
+
   inverseKinematics(
     q: JointAngles,
     joint: string,
@@ -183,14 +218,16 @@ class Kinematics {
     maxIterations: number = 100,
   ): [JointAngles, Vector3, number, LinkTransformations] {
     let dErr = new Vector3(1000, 1000, 1000)
-    const dq = 0.1
+    const dq = 0.05
+    const damping = 0.1
+    const maxStep = 0.25
     let count = 0
     const vec = this.configToVector(q)
-    const q3 = this.vectorToConfig(vec)
-    let fwd2 = this.forwardKinematics(q3, A)
+    let fwd2 = this.forwardKinematics(this.vectorToConfig(vec), A)
 
+    // Damped least squares: delta_q = J^T (J J^T + lambda^2 I)^-1 error.
+    // Converges for arbitrary targets instead of only tiny incremental steps.
     while (dErr.lengthSq() >= limit && count++ < maxIterations) {
-      // console.log(`count ${count}, dErr ${dErr.lengthSq()}`);
       const q2 = this.vectorToConfig(vec)
       fwd2 = this.forwardKinematics(q2, A)
 
@@ -198,14 +235,43 @@ class Kinematics {
       dErr = new Vector3(target.x - pos.x, target.y - pos.y, target.z - pos.z)
 
       const jac = this.calcJacobian(q2, joint, pos, dq, A)
-      // console.log("Jacobian", JSON.stringify(jac));
+
+      // Accumulate J J^T (3x3) and damp the diagonal.
+      const a: number[][] = [
+        [0, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+      ]
+      for (const col of jac) {
+        a[0][0] += col.x * col.x
+        a[0][1] += col.x * col.y
+        a[0][2] += col.x * col.z
+        a[1][0] += col.y * col.x
+        a[1][1] += col.y * col.y
+        a[1][2] += col.y * col.z
+        a[2][0] += col.z * col.x
+        a[2][1] += col.z * col.y
+        a[2][2] += col.z * col.z
+      }
+      a[0][0] += damping * damping
+      a[1][1] += damping * damping
+      a[2][2] += damping * damping
+
+      const x = this.solveLinear3(a, dErr)
+      if (!x) {
+        break
+      }
 
       for (let i = 0; i < this.qConfigLength; i++) {
         const jj = jac[i]
-        const delta = jj.x * dErr.x + jj.y * dErr.y + jj.z * dErr.z
-        if (delta !== 0.0) {
-          vec[i] = vec[i] + alpha * delta
+        let d = alpha * (jj.x * x.x + jj.y * x.y + jj.z * x.z)
+        if (d > maxStep) {
+          d = maxStep
         }
+        else if (d < -maxStep) {
+          d = -maxStep
+        }
+        vec[i] = vec[i] + d
       }
     }
 
@@ -217,7 +283,6 @@ class Kinematics {
     obj.traverse((child) => {
       if (child instanceof Object3D) {
         const name = child.name
-        console.log(`child name: ${name}`)
         map[name] = child
       }
     })
@@ -281,7 +346,6 @@ class Kinematics {
   getCurrentStateConfig() {
     const q: JointAngles = {}
     for (const name in this.map) {
-      console.log(`child name: ${name}`)
       if (name.startsWith('RJoint_')) {
         const child = this.map[name]
         if (child.rotation && child.rotation.isEuler) {
@@ -291,18 +355,13 @@ class Kinematics {
               y: child.rotation.y,
               z: child.rotation.z,
             }
-            console.log(
-              `child rotation xyz: ${child.rotation.x}, ${child.rotation.y}, ${child.rotation.z}`,
-            )
           }
           else if (name.includes('_Z_')) {
             q[name] = child.rotation.z
-            console.log(`child rotation z: ${child.rotation.z}`)
           }
         }
       }
     }
-    console.log(`getCurrentState q: ${JSON.stringify(q)}`)
     return q
   }
 

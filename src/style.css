@@ -52,3 +52,114 @@ body {
   text-decoration: none;
   margin: 0 0.25rem;
 }
+
+/* Game HUD */
+#hud {
+  position: fixed;
+  top: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.hud-panel {
+  background: rgba(16, 16, 16, 0.78);
+  border: 1px solid #444;
+  border-radius: 10px;
+  padding: 0.65rem 1.1rem;
+  color: #eee;
+  text-align: center;
+  min-width: 20rem;
+  max-width: 32rem;
+}
+
+.hud-msg {
+  font-size: 0.85rem;
+  min-height: 1.2em;
+}
+
+.hud-msg-ok {
+  color: #4ade80;
+}
+
+.hud-msg-warn {
+  color: #f87171;
+}
+
+.hud-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 1rem;
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.hud-row button,
+.win-card button {
+  pointer-events: auto;
+  font-family: inherit;
+  font-size: 0.75rem;
+  color: #eee;
+  background: #2b2b2b;
+  border: 1px solid #555;
+  border-radius: 6px;
+  padding: 0.3rem 0.7rem;
+  cursor: pointer;
+}
+
+.hud-row button:hover,
+.win-card button:hover {
+  background: #3d3d3d;
+}
+
+.hud-row button.active {
+  background: #14532d;
+  border-color: #22c55e;
+  color: #d9f99d;
+}
+
+.hidden {
+  display: none !important;
+}
+
+#win-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.6);
+  z-index: 20;
+}
+
+#win-overlay.hidden {
+  display: none;
+}
+
+.win-card {
+  pointer-events: auto;
+  background: #1c1c1c;
+  border: 1px solid #555;
+  border-radius: 14px;
+  padding: 2rem 3rem;
+  color: #eee;
+  text-align: center;
+}
+
+.win-card h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.6rem;
+  font-weight: 600;
+}
+
+.win-card p {
+  margin: 0 0 1.25rem;
+  font-size: 0.9rem;
+  color: #bbb;
+}
